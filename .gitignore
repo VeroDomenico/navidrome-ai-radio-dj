@@ -1,0 +1,11 @@
+/target
+.env
+/data
+/kokoro-fastapi
+*.db
+*.db-shm
+*.db-wal
+*.pcm
+*.mp3
+*.wav
+.DS_Store

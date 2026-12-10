@@ -1,0 +1,22 @@
+services:
+  navidrome-ai-dj:
+    build: .
+    container_name: navidrome-ai-dj
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+
+  # Optional bundled Kokoro-FastAPI container (start with: docker compose --profile with-kokoro up -d)
+  kokoro-tts:
+    profiles: ["with-kokoro"]
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    container_name: kokoro-tts
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
