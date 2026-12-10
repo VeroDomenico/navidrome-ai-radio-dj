@@ -71,7 +71,6 @@ pub struct Config {
 
     pub ffmpeg_bin: String,
     pub crossfade_seconds: f32,
-    pub voice_duck_gain: f32,
     pub dj_block_size: usize,
     pub sync_interval_seconds: u64,
 }
@@ -152,10 +151,6 @@ impl Config {
                 .parse::<f32>()
                 .unwrap_or(4.0)
                 .clamp(0.0, 12.0),
-            voice_duck_gain: env_str("VOICE_DUCK_GAIN", "0.22")
-                .parse::<f32>()
-                .unwrap_or(0.22)
-                .clamp(0.05, 0.8),
             dj_block_size: env_str("DJ_BLOCK_SIZE", "4")
                 .parse::<usize>()
                 .unwrap_or(4)
