@@ -63,7 +63,12 @@ impl DjBrain {
             LlmProvider::Openai => format!("{}/v1/models", self.llm_url),
             LlmProvider::Ollama => format!("{}/api/tags", self.llm_url),
         };
-        matches!(self.http.get_bytes(&url, 3).await, Ok((200..=299, _)))
+        matches!(
+            self.http
+                .get_bytes_with_auth(&url, self.llm_api_key.as_deref(), 5)
+                .await,
+            Ok((200..=299, _))
+        )
     }
 
     pub async fn plan_next_block(
@@ -210,10 +215,16 @@ impl DjBrain {
 
         let system_prompt = "You curate cohesive music blocks and output strictly valid JSON.";
 
+        let started = std::time::Instant::now();
         let content = match self.provider {
             LlmProvider::Openai => self.call_openai_chat(system_prompt, &user_prompt).await?,
             LlmProvider::Ollama => self.call_ollama_chat(system_prompt, &user_prompt).await?,
         };
+        info!(
+            model = %self.llm_model,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "LLM block planned"
+        );
 
         parse_llm_json(&content)
     }
@@ -224,7 +235,10 @@ impl DjBrain {
             return Ok(configured.to_string());
         }
         let url = format!("{}/v1/models", self.llm_url);
-        let (status, body) = self.http.get_text(&url, 10).await?;
+        let (status, body) = self
+            .http
+            .get_text_with_auth(&url, self.llm_api_key.as_deref(), 10)
+            .await?;
         if status >= 400 {
             anyhow::bail!("OpenAI /v1/models HTTP {status}: {body}");
         }

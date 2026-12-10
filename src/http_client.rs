@@ -24,8 +24,29 @@ impl HttpClient {
             .await
     }
 
+    pub async fn get_bytes_with_auth(
+        &self,
+        url: &str,
+        bearer_token: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<(u16, Vec<u8>)> {
+        self.run_curl("GET", url, None, bearer_token, None, timeout_secs)
+            .await
+    }
+
     pub async fn get_text(&self, url: &str, timeout_secs: u64) -> Result<(u16, String)> {
-        let (status, bytes) = self.get_bytes(url, timeout_secs).await?;
+        self.get_text_with_auth(url, None, timeout_secs).await
+    }
+
+    pub async fn get_text_with_auth(
+        &self,
+        url: &str,
+        bearer_token: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<(u16, String)> {
+        let (status, bytes) = self
+            .get_bytes_with_auth(url, bearer_token, timeout_secs)
+            .await?;
         let text = String::from_utf8(bytes).context("HTTP response was not valid UTF-8")?;
         Ok((status, text))
     }

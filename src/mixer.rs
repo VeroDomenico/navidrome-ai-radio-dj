@@ -189,10 +189,6 @@ impl StreamEngine {
             }
 
             let playing = current.take().unwrap();
-            if queue.is_empty() {
-                self.refill_queue(&mut queue, active_prompt.as_deref(), &mut last_theme)
-                    .await;
-            }
 
             // Update Now Playing state + notify Navidrome (Now Playing).
             {
@@ -219,10 +215,30 @@ impl StreamEngine {
             let _ = self.store.record_played(&playing.item.track).await;
 
             // Pop the next queued track up front so `next_future` doesn't borrow `queue`.
+            // If the queue is empty, the next block is planned here too, so the LLM call
+            // runs while this track plays instead of stalling the stream.
             let next_pair = queue.pop_front();
-            let next_future = async {
-                if let Some((next_block, next_item)) = next_pair {
-                    match self.prepare_track(&cache_dir, &next_block, next_item).await {
+            let plan_prompt = active_prompt.clone();
+            let plan_theme = last_theme;
+            let engine: &Self = &self;
+            let cache_dir_ref: &Path = &cache_dir;
+            let next_future = async move {
+                let mut planned: Option<(VecDeque<(PlannedBlock, PlannedTrack)>, BlockTheme)> = None;
+                let next_pair = match next_pair {
+                    Some(pair) => Some(pair),
+                    None => {
+                        let mut fresh = VecDeque::new();
+                        let mut theme = plan_theme;
+                        engine.refill_queue(&mut fresh, plan_prompt.as_deref(), &mut theme).await;
+                        let first = fresh.pop_front();
+                        if let Some(t) = theme {
+                            planned = Some((fresh, t));
+                        }
+                        first
+                    }
+                };
+                let prepared = if let Some((next_block, next_item)) = next_pair {
+                    match engine.prepare_track(cache_dir_ref, &next_block, next_item).await {
                         Ok(prep) => Some(prep),
                         Err(err) => {
                             warn!("Failed preparing upcoming track: {err}");
@@ -231,11 +247,13 @@ impl StreamEngine {
                     }
                 } else {
                     None
-                }
+                };
+                (prepared, planned)
             };
             tokio::pin!(next_future);
             let mut next_prepared: Option<PreparedTrack> = None;
             let mut next_done = false;
+            let mut queue_replaced = false;
 
             let settings = self.store.settings().await;
             let crossfade_bytes = align_frame_bytes(
@@ -267,6 +285,7 @@ impl StreamEngine {
                                     break;
                                 }
                                 MixerCommand::RefreshQueue => {
+                                    queue_replaced = true;
                                     queue.clear();
                                     self.refill_queue(&mut queue, active_prompt.as_deref(), &mut last_theme).await;
                                     let mut np = self.now_playing.write().await;
@@ -274,9 +293,17 @@ impl StreamEngine {
                                 }
                             }
                         }
-                        res = &mut next_future => {
-                            next_prepared = res;
+                        (prep, planned) = &mut next_future => {
+                            next_prepared = prep;
                             next_done = true;
+                            if let Some((rest, theme)) = planned {
+                                last_theme = Some(theme);
+                                if !queue_replaced {
+                                    queue.extend(rest);
+                                }
+                                let mut np = self.now_playing.write().await;
+                                np.upcoming = queue.iter().map(|(_, t)| t.track.clone()).collect();
+                            }
                         }
                         _ = sleep_until_next_tick(&mut start_instant, &mut ticks_sent) => {}
                     }
@@ -297,6 +324,7 @@ impl StreamEngine {
                                     break;
                                 }
                                 MixerCommand::RefreshQueue => {
+                                    queue_replaced = true;
                                     queue.clear();
                                     self.refill_queue(&mut queue, active_prompt.as_deref(), &mut last_theme).await;
                                     let mut np = self.now_playing.write().await;
@@ -336,7 +364,14 @@ impl StreamEngine {
 
             // Finish waiting for next_prepared if still preparing before crossfade.
             if !next_done {
-                next_prepared = next_future.await;
+                let (prep, planned) = next_future.await;
+                next_prepared = prep;
+                if let Some((rest, theme)) = planned {
+                    last_theme = Some(theme);
+                    if !queue_replaced {
+                        queue.extend(rest);
+                    }
+                }
             }
 
             // Scrobble completed play to Navidrome.
@@ -352,7 +387,16 @@ impl StreamEngine {
             // Crossfade tail of current track with head of next track.
             let tail = &playing.pcm[main_end..];
             if !tail.is_empty() {
-                if let Some(ref mut next) = next_prepared {
+                let next_starts_with_dj = next_prepared
+                    .as_ref()
+                    .is_some_and(|n| n.voiceover_active);
+                if next_starts_with_dj {
+                    // Let the song finish cleanly so the DJ isn't buried in a crossfade.
+                    for chunk in fade_out_pcm(tail).chunks(TICK_BYTES) {
+                        let _ = pcm_tx.send(chunk.to_vec()).await;
+                        tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
+                    }
+                } else if let Some(ref mut next) = next_prepared {
                     let overlap = align_frame_bytes(tail.len().min(next.pcm.len()));
                     let mixed = crossfade_pcm_frames(&tail[..overlap], &next.pcm[..overlap]);
                     for chunk in mixed.chunks(TICK_BYTES) {
@@ -402,30 +446,43 @@ impl StreamEngine {
         let pcm_path = cache_dir.join(format!("track_{track_id}.pcm"));
         let tts_path = cache_dir.join(format!("tts_{track_id}.wav"));
 
-        self.navidrome
-            .download_song(track_id, &audio_path)
-            .await
-            .with_context(|| format!("downloading track {track_id} from Navidrome"))?;
+        let started = std::time::Instant::now();
+        let script = if settings.voiceover_mode != VoiceoverMode::Off {
+            item.voiceover_script.clone()
+        } else {
+            None
+        };
 
-        let mut voiceover_active = false;
-        let mut use_tts = false;
-        if settings.voiceover_mode != VoiceoverMode::Off {
-            if let Some(ref script) = item.voiceover_script {
-                match self
-                    .tts
-                    .synthesize_wav(script, &settings.kokoro_voice, settings.kokoro_speed, &tts_path)
-                    .await
-                {
-                    Ok(()) => {
-                        use_tts = true;
-                        voiceover_active = true;
-                    }
-                    Err(err) => {
-                        warn!("Kokoro TTS synthesis failed (continuing without voiceover): {err}");
-                    }
+        // Download the song and synthesize the DJ voice at the same time.
+        let download = async {
+            self.navidrome
+                .download_song(track_id, &audio_path)
+                .await
+                .with_context(|| format!("downloading track {track_id} from Navidrome"))
+        };
+        let tts = async {
+            let Some(script) = script.as_deref() else {
+                return false;
+            };
+            match self
+                .tts
+                .synthesize_wav(script, &settings.kokoro_voice, settings.kokoro_speed, &tts_path)
+                .await
+            {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!("Kokoro TTS synthesis failed (continuing without voiceover): {err}");
+                    false
                 }
             }
+        };
+        let (download_res, use_tts) = tokio::join!(download, tts);
+        if let Err(err) = download_res {
+            let _ = tokio::fs::remove_file(&tts_path).await;
+            return Err(err);
         }
+        let voiceover_active = use_tts;
+        let fetch_ms = started.elapsed().as_millis() as u64;
 
         let decode_res = decode_to_pcm(
             &self.cfg.ffmpeg_bin,
@@ -433,7 +490,6 @@ impl StreamEngine {
             if use_tts { Some(&tts_path) } else { None },
             &pcm_path,
             item.track.replay_gain_track_db,
-            self.cfg.voice_duck_gain,
         )
         .await;
 
@@ -452,6 +508,8 @@ impl StreamEngine {
             track = %item.track.title,
             artist = %item.track.artist,
             voiceover = voiceover_active,
+            fetch_ms,
+            total_ms = started.elapsed().as_millis() as u64,
             bytes = pcm.len(),
             "Prepared track PCM"
         );
@@ -480,7 +538,6 @@ async fn decode_to_pcm(
     tts_wav_path: Option<&Path>,
     out_pcm_path: &Path,
     replay_gain_db: Option<f32>,
-    duck_gain: f32,
 ) -> Result<()> {
     let gain_filter = replay_gain_db
         .map(|db| format!(",volume={db:.2}dB"))
@@ -490,14 +547,11 @@ async fn decode_to_pcm(
     cmd.args(["-y", "-v", "error", "-i"]).arg(audio_path);
 
     if let Some(tts_path) = tts_wav_path {
-        // Sidechain-duck music smoothly whenever Kokoro voiceover speaks after a 900ms intro lead-in.
-        let ratio = (1.0 / duck_gain.clamp(0.08, 0.7)).clamp(2.0, 12.0);
+        // DJ speaks first on a clean channel, then the song kicks off after a short breath.
         let filter = format!(
             "[0:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo{gain_filter}[music];\
-             [1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,adelay=900|900,apad[voice_pad];\
-             [voice_pad]asplit=2[voice_sc][voice_mix];\
-             [music][voice_sc]sidechaincompress=threshold=0.012:ratio={ratio:.1}:attack=120:release=450[ducked];\
-             [ducked][voice_mix]amix=inputs=2:duration=first:normalize=0[out]"
+             [1:a]aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,apad=pad_dur=0.35[voice];\
+             [voice][music]concat=n=2:v=0:a=1[out]"
         );
         cmd.arg("-i")
             .arg(tts_path)
